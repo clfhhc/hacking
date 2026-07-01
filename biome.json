@@ -7,7 +7,7 @@
     }
   },
   "files": {
-    "includes": ["**", "!coverage", "!node_modules", "!pnpm-lock.yaml"]
+    "includes": ["**", "!coverage", "!node_modules", "!out", "!pnpm-lock.yaml", "!tmp"]
   },
   "formatter": {
     "enabled": true,

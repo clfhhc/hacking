@@ -1,10 +1,12 @@
 import { once } from "node:events";
 import { createWriteStream } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
 const DEFAULT_START_URL = "https://www.mozilla.org/en-US/";
 const DEFAULT_OUTPUT_PATH = "out/mozilla-links.jsonl";
+const DEFAULT_LLM_BASELINE_PATH = "canaries/mozilla-homepage-llm-baseline.json";
+const DEFAULT_CANARY_REPORT_PATH = "out/mozilla-homepage-canary.json";
 const DEFAULT_MAX_DEPTH = 3;
 const DEFAULT_CONCURRENCY = 40;
 const DEFAULT_TIMEOUT_MS = 8_000;
@@ -75,6 +77,14 @@ export interface CrawlOptions {
   fetchPage?: FetchPage;
 }
 
+export interface LlmHomepageCanaryOptions {
+  startUrl?: string;
+  baselinePath?: string;
+  reportPath?: string;
+  timeoutMs?: number;
+  fetchPage?: FetchPage;
+}
+
 export interface FetchResult {
   finalUrl: string;
   status: number;
@@ -113,6 +123,47 @@ export interface CrawlSummary {
   uniquePagesScheduled: number;
   uniqueLinksFound: number;
   elapsedMs: number;
+}
+
+export interface LlmLinkBaseline {
+  source: "llm-chat" | string;
+  startUrl: string;
+  fetchedAt?: string;
+  links: string[];
+  notes?: string;
+}
+
+export interface LlmHomepageCanaryReport {
+  startUrl: string;
+  baselinePath: string;
+  reportPath: string;
+  checkedAt: string;
+  passed: boolean;
+  failures: string[];
+  baseline: {
+    source: string;
+    fetchedAt?: string;
+    rawLinkCount: number;
+    comparableLinkCount: number;
+    ignoredLinks: string[];
+  };
+  mechanical: {
+    finalUrl: string | null;
+    status: number | null;
+    contentType?: string;
+    elapsedMs: number;
+    linkCount: number;
+    error?: string;
+  };
+  matchedLinks: string[];
+  missingFromMechanical: string[];
+  extraFromMechanical: string[];
+}
+
+interface CliOptions extends CrawlOptions {
+  canary?: "llm-homepage";
+  llmBaselinePath?: string;
+  canaryReportPath?: string;
 }
 
 export function extractHrefValues(html: string): string[] {
@@ -286,6 +337,103 @@ export async function crawlMozillaLinks(options: CrawlOptions = {}): Promise<Cra
   };
 }
 
+export async function runLlmHomepageCanary(
+  options: LlmHomepageCanaryOptions = {},
+): Promise<LlmHomepageCanaryReport> {
+  const startUrl = normalizeReadableEnUsUrl(
+    options.startUrl ?? DEFAULT_START_URL,
+    DEFAULT_START_URL,
+  );
+  if (!startUrl) {
+    throw new Error("startUrl must be on https://www.mozilla.org/en-US/");
+  }
+
+  const baselinePath = options.baselinePath ?? DEFAULT_LLM_BASELINE_PATH;
+  const reportPath = options.reportPath ?? DEFAULT_CANARY_REPORT_PATH;
+  const baseline = await readLlmLinkBaseline(baselinePath);
+  const normalizedBaseline = normalizeBaselineLinks(baseline.links, baseline.startUrl || startUrl);
+  const failures: string[] = [];
+
+  if (normalizedBaseline.links.length === 0) {
+    failures.push("LLM baseline has no comparable readable en-US links.");
+  }
+
+  const startedAt = performance.now();
+  let finalUrl: string | null = null;
+  let status: number | null = null;
+  let contentType: string | undefined;
+  let mechanicalLinks: string[] = [];
+  let error: string | undefined;
+
+  try {
+    const response = await (options.fetchPage ?? fetchHtmlPage)(
+      startUrl,
+      clampInteger(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, 500, 60_000),
+    );
+    finalUrl = response.finalUrl;
+    status = response.status;
+    contentType = response.contentType;
+
+    if (status < 200 || status >= 300) {
+      failures.push(`Mechanical homepage fetch returned HTTP ${status}.`);
+    }
+
+    if (!contentType.toLowerCase().includes("text/html")) {
+      failures.push("Mechanical homepage fetch did not return HTML.");
+    } else {
+      const baseUrl = normalizeReadableEnUsUrl(finalUrl, startUrl) ?? startUrl;
+      mechanicalLinks = extractReadableEnUsLinks(response.body, baseUrl);
+    }
+  } catch (caughtError) {
+    error = caughtError instanceof Error ? caughtError.message : String(caughtError);
+    failures.push(`Mechanical homepage fetch failed: ${error}`);
+  }
+
+  const mechanicalSet = new Set(mechanicalLinks);
+  const baselineSet = new Set(normalizedBaseline.links);
+  const matchedLinks = normalizedBaseline.links.filter((link) => mechanicalSet.has(link));
+  const missingFromMechanical = normalizedBaseline.links.filter((link) => !mechanicalSet.has(link));
+  const extraFromMechanical = mechanicalLinks.filter((link) => !baselineSet.has(link));
+
+  if (missingFromMechanical.length > 0) {
+    failures.push(
+      `Mechanical extraction missed ${missingFromMechanical.length} link(s) from the LLM baseline.`,
+    );
+  }
+
+  const report: LlmHomepageCanaryReport = {
+    startUrl,
+    baselinePath,
+    reportPath,
+    checkedAt: new Date().toISOString(),
+    passed: failures.length === 0,
+    failures,
+    baseline: {
+      source: baseline.source,
+      rawLinkCount: baseline.links.length,
+      comparableLinkCount: normalizedBaseline.links.length,
+      ignoredLinks: normalizedBaseline.ignoredLinks,
+      ...(baseline.fetchedAt ? { fetchedAt: baseline.fetchedAt } : {}),
+    },
+    mechanical: {
+      finalUrl,
+      status,
+      elapsedMs: Math.round(performance.now() - startedAt),
+      linkCount: mechanicalLinks.length,
+      ...(contentType ? { contentType } : {}),
+      ...(error ? { error } : {}),
+    },
+    matchedLinks,
+    missingFromMechanical,
+    extraFromMechanical,
+  };
+
+  await mkdir(dirname(resolve(reportPath)), { recursive: true });
+  await writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+
+  return report;
+}
+
 async function crawlDepth(
   urls: string[],
   depth: number,
@@ -352,6 +500,46 @@ async function writeJsonLine(writer: NodeJS.WritableStream, value: PageLog): Pro
   }
 }
 
+async function readLlmLinkBaseline(path: string): Promise<LlmLinkBaseline> {
+  const parsed = JSON.parse(await readFile(path, "utf8")) as Partial<LlmLinkBaseline>;
+
+  if (!parsed.source || !parsed.startUrl || !Array.isArray(parsed.links)) {
+    throw new Error(
+      `Invalid LLM baseline at ${path}. Expected source, startUrl, and links fields.`,
+    );
+  }
+
+  return {
+    source: parsed.source,
+    startUrl: parsed.startUrl,
+    links: parsed.links.filter((link): link is string => typeof link === "string"),
+    ...(parsed.fetchedAt ? { fetchedAt: parsed.fetchedAt } : {}),
+    ...(parsed.notes ? { notes: parsed.notes } : {}),
+  };
+}
+
+function normalizeBaselineLinks(
+  rawLinks: string[],
+  baseUrl: string,
+): { links: string[]; ignoredLinks: string[] } {
+  const links = new Set<string>();
+  const ignoredLinks = new Set<string>();
+
+  for (const rawLink of rawLinks) {
+    const normalizedLink = normalizeReadableEnUsUrl(rawLink, baseUrl);
+    if (normalizedLink) {
+      links.add(normalizedLink);
+    } else {
+      ignoredLinks.add(rawLink);
+    }
+  }
+
+  return {
+    links: [...links].sort(),
+    ignoredLinks: [...ignoredLinks].sort(),
+  };
+}
+
 function resolveOptions(options: CrawlOptions): ResolvedOptions {
   const startUrl = normalizeReadableEnUsUrl(
     options.startUrl ?? DEFAULT_START_URL,
@@ -405,8 +593,8 @@ function clampInteger(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.trunc(value)));
 }
 
-function parseCliArgs(argv: string[]): CrawlOptions {
-  const options: CrawlOptions = {};
+function parseCliArgs(argv: string[]): CliOptions {
+  const options: CliOptions = {};
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -430,6 +618,18 @@ function parseCliArgs(argv: string[]): CrawlOptions {
     } else if (arg === "--max-pages" && next) {
       options.maxPages = Number(next);
       index += 1;
+    } else if (arg === "--canary" && next) {
+      if (next !== "llm-homepage") {
+        throw new Error(`Unsupported canary: ${next}`);
+      }
+      options.canary = next;
+      index += 1;
+    } else if (arg === "--llm-baseline" && next) {
+      options.llmBaselinePath = next;
+      index += 1;
+    } else if (arg === "--canary-report" && next) {
+      options.canaryReportPath = next;
+      index += 1;
     } else if (arg === "--help") {
       printHelp();
       process.exit(0);
@@ -449,13 +649,42 @@ Options:
   --concurrency <number>  Concurrent fetches. Defaults to ${DEFAULT_CONCURRENCY}
   --timeout-ms <number>   Per-request timeout. Defaults to ${DEFAULT_TIMEOUT_MS}
   --max-pages <number>    Optional safety cap for local testing
+  --canary llm-homepage   Compare homepage extraction against an LLM chat baseline
+  --llm-baseline <path>   Baseline path. Defaults to ${DEFAULT_LLM_BASELINE_PATH}
+  --canary-report <path>  Canary report path. Defaults to ${DEFAULT_CANARY_REPORT_PATH}
 `);
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  crawlMozillaLinks(parseCliArgs(process.argv.slice(2)))
-    .then((summary) => {
-      console.log(JSON.stringify(summary, null, 2));
+  const cliOptions = parseCliArgs(process.argv.slice(2));
+  const canaryOptions: LlmHomepageCanaryOptions = {};
+  if (cliOptions.startUrl) {
+    canaryOptions.startUrl = cliOptions.startUrl;
+  }
+  if (cliOptions.llmBaselinePath) {
+    canaryOptions.baselinePath = cliOptions.llmBaselinePath;
+  }
+  if (cliOptions.canaryReportPath) {
+    canaryOptions.reportPath = cliOptions.canaryReportPath;
+  }
+  if (cliOptions.timeoutMs) {
+    canaryOptions.timeoutMs = cliOptions.timeoutMs;
+  }
+  if (cliOptions.fetchPage) {
+    canaryOptions.fetchPage = cliOptions.fetchPage;
+  }
+
+  const command =
+    cliOptions.canary === "llm-homepage"
+      ? runLlmHomepageCanary(canaryOptions)
+      : crawlMozillaLinks(cliOptions);
+
+  command
+    .then((result) => {
+      console.log(JSON.stringify(result, null, 2));
+      if ("passed" in result && !result.passed) {
+        process.exitCode = 1;
+      }
     })
     .catch((error: unknown) => {
       console.error(error instanceof Error ? error.message : error);

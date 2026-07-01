@@ -1,0 +1,22 @@
+{
+  "source": "llm-chat",
+  "startUrl": "https://www.mozilla.org/en-US/",
+  "fetchedAt": "2026-07-01T18:39:37Z",
+  "notes": "Baseline links surfaced by the LLM chat-side fetch of https://www.mozilla.org/en-US/. This is a lower-bound canary: mechanical extraction may find additional in-scope links.",
+  "links": [
+    "https://www.mozilla.org/en-US/about/",
+    "https://www.mozilla.org/en-US/about/governance/policies/participation/",
+    "https://www.mozilla.org/en-US/about/leadership/",
+    "https://www.mozilla.org/en-US/about/legal/",
+    "https://www.mozilla.org/en-US/about/manifesto/",
+    "https://www.mozilla.org/en-US/about/this-site/",
+    "https://www.mozilla.org/en-US/advertising/",
+    "https://www.mozilla.org/en-US/contact/",
+    "https://www.mozilla.org/en-US/contribute/",
+    "https://www.mozilla.org/en-US/privacy/websites/",
+    "https://www.mozilla.org/en-US/products/",
+    "https://www.mozilla.org/en-US/products/monitor/",
+    "https://www.mozilla.org/en-US/products/vpn/",
+    "https://www.mozilla.org/en-US/security/"
+  ]
+}

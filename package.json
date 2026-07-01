@@ -8,6 +8,7 @@
     "node": "24.18.0"
   },
   "scripts": {
+    "canary:llm-homepage": "node src/index.ts --canary llm-homepage --llm-baseline canaries/mozilla-homepage-llm-baseline.json --canary-report out/mozilla-homepage-canary.json",
     "check": "biome check . && tsc --noEmit && vitest run",
     "coverage": "vitest run --coverage",
     "crawl": "node src/index.ts",

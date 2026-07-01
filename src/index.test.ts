@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -8,6 +8,7 @@ import {
   extractReadableEnUsLinks,
   type FetchPage,
   normalizeReadableEnUsUrl,
+  runLlmHomepageCanary,
 } from "./index.ts";
 
 describe("extractHrefValues", () => {
@@ -119,5 +120,93 @@ describe("crawlMozillaLinks", () => {
       "https://www.mozilla.org/en-US/about/",
       "https://www.mozilla.org/en-US/firefox/",
     ]);
+  });
+});
+
+describe("runLlmHomepageCanary", () => {
+  it("passes when mechanical extraction covers every comparable LLM baseline link", async () => {
+    const baselinePath = "tmp/llm-baseline-pass.json";
+    const reportPath = "tmp/llm-canary-pass.json";
+    await mkdir(dirname(baselinePath), { recursive: true });
+    await rm(baselinePath, { force: true });
+    await rm(reportPath, { force: true });
+
+    await writeFile(
+      baselinePath,
+      JSON.stringify({
+        source: "llm-chat",
+        startUrl: "https://www.mozilla.org/en-US/",
+        links: [
+          "/en-US/about/",
+          "https://www.mozilla.org/en-US/products/vpn/",
+          "https://developer.mozilla.org/en-US/",
+        ],
+      }),
+    );
+
+    const fetchPage: FetchPage = async (url) => ({
+      finalUrl: url,
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      body: `
+        <a href="/en-US/about/">About</a>
+        <a href="/en-US/products/vpn/">VPN</a>
+        <a href="/en-US/careers/">Careers</a>
+      `,
+    });
+
+    const report = await runLlmHomepageCanary({
+      baselinePath,
+      reportPath,
+      fetchPage,
+    });
+
+    const persistedReport = JSON.parse(await readFile(reportPath, "utf8")) as typeof report;
+
+    expect(report.passed).toBe(true);
+    expect(report.missingFromMechanical).toEqual([]);
+    expect(report.matchedLinks).toEqual([
+      "https://www.mozilla.org/en-US/about/",
+      "https://www.mozilla.org/en-US/products/vpn/",
+    ]);
+    expect(report.extraFromMechanical).toEqual(["https://www.mozilla.org/en-US/careers/"]);
+    expect(report.baseline.ignoredLinks).toEqual(["https://developer.mozilla.org/en-US/"]);
+    expect(persistedReport.passed).toBe(true);
+  });
+
+  it("fails when mechanical extraction misses a comparable LLM baseline link", async () => {
+    const baselinePath = "tmp/llm-baseline-fail.json";
+    const reportPath = "tmp/llm-canary-fail.json";
+    await mkdir(dirname(baselinePath), { recursive: true });
+    await rm(baselinePath, { force: true });
+    await rm(reportPath, { force: true });
+
+    await writeFile(
+      baselinePath,
+      JSON.stringify({
+        source: "llm-chat",
+        startUrl: "https://www.mozilla.org/en-US/",
+        links: ["/en-US/about/", "/en-US/contact/"],
+      }),
+    );
+
+    const fetchPage: FetchPage = async (url) => ({
+      finalUrl: url,
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      body: `<a href="/en-US/about/">About</a>`,
+    });
+
+    const report = await runLlmHomepageCanary({
+      baselinePath,
+      reportPath,
+      fetchPage,
+    });
+
+    expect(report.passed).toBe(false);
+    expect(report.missingFromMechanical).toEqual(["https://www.mozilla.org/en-US/contact/"]);
+    expect(report.failures).toContain(
+      "Mechanical extraction missed 1 link(s) from the LLM baseline.",
+    );
   });
 });
